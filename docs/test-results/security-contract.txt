@@ -1,0 +1,6 @@
+PASS RS256/JWT claims, public-only JWKS and UTF-8 password limit
+PASS strict integer cents, bounds, problem responses, keys and cursor validation
+PASS original PENDING replay after settlement, invalid token and admin isolation
+PASS login rate limit and Retry-After
+PASS OpenAPI server URLs preserve the edge port for Swagger calls
+Security/contract smoke suite passed.

@@ -1,0 +1,26 @@
+PASS B2: register, login and one wallet per user
+PASS B3: asynchronous deposit
+PASS B4: transfer and balances
+PASS B5: withdrawal and balances
+PASS B6: invalid operations leave balances unchanged
+PASS B7: authentication, ownership, admin roles and notifications
+PASS F1: 2,000 seeded random transfers / 32 threads / all invariants
+PASS F2: atomic balance checks under concurrency
+PASS F3: concurrent identical idempotency keys
+PASS F4: changed request body rejected
+PASS F5: lost-response replay without another transfer
+PASS F6: daily limit, sequential and concurrent
+PASS F7: ownership isolation for every resource type
+PASS F8: cursor pagination during new postings
+PASS F9: duplicate bank webhooks credit once
+PASS F10: invalid and stale webhook signatures rejected
+PASS F11: timeout is unknown; reconciliation confirms payout
+PASS F12: webhook/reconciliation racing settlement
+PASS F13: bank outage queues work and recovers
+PASS F14: decline restores balance, ledger and daily allowance
+PASS F15: Kafka outage does not block API; backlog recovers
+PASS F16: duplicate Kafka event is ignored
+PASS F17: original malformed key/value reaches DLT; next valid event is consumed
+PASS RES-8: process kill/restart recovers pending funds
+PASS Final integrity report
+Full HTTP acceptance suite passed.

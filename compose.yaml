@@ -1,0 +1,137 @@
+name: digital-wallet
+x-java: &java
+  restart: unless-stopped
+  init: true
+  stop_grace_period: 25s
+  environment: &base-env
+    OTEL_ENDPOINT: http://jaeger:4318/v1/traces
+    SPRING_JACKSON_MAPPER_ALLOW_COERCION_OF_SCALARS: "false"
+    SPRING_MAIN_BANNER_MODE: "off"
+  depends_on:
+    postgres: {condition: service_healthy}
+    kafka: {condition: service_healthy}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run python3 scripts/setup.py}
+      AUTH_DB_PASSWORD: ${AUTH_DB_PASSWORD}
+      WALLET_DB_PASSWORD: ${WALLET_DB_PASSWORD}
+      NOTIFICATION_DB_PASSWORD: ${NOTIFICATION_DB_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./infra/postgres/init.sh:/docker-entrypoint-initdb.d/init.sh:ro
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U postgres]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  kafka:
+    image: apache/kafka:3.9.1
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+    volumes: [kafka-data:/var/lib/kafka/data]
+    healthcheck:
+      test: [CMD-SHELL, /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+  auth-service:
+    <<: *java
+    build: {context: ., args: {SERVICE: auth-service}}
+    environment:
+      <<: *base-env
+      LOGGING_STRUCTURED_JSON_ADD_SERVICE: auth-service
+      DB_PASSWORD: ${AUTH_DB_PASSWORD}
+      ADMIN_USERNAME: ${ADMIN_USERNAME}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+  wallet-service:
+    <<: *java
+    build: {context: ., args: {SERVICE: wallet-service}}
+    environment:
+      <<: *base-env
+      LOGGING_STRUCTURED_JSON_ADD_SERVICE: wallet-service
+      DB_PASSWORD: ${WALLET_DB_PASSWORD}
+      BANK_API_KEY: ${BANK_API_KEY}
+      BANK_WEBHOOK_SECRET: ${BANK_WEBHOOK_SECRET}
+  notification-service:
+    <<: *java
+    build: {context: ., args: {SERVICE: notification-service}}
+    environment:
+      <<: *base-env
+      LOGGING_STRUCTURED_JSON_ADD_SERVICE: notification-service
+      DB_PASSWORD: ${NOTIFICATION_DB_PASSWORD}
+  bank-simulator:
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 25s
+    build: {context: ., args: {SERVICE: bank-simulator}}
+    environment:
+      <<: *base-env
+      LOGGING_STRUCTURED_JSON_ADD_SERVICE: bank-simulator
+      BANK_API_KEY: ${BANK_API_KEY}
+      BANK_WEBHOOK_SECRET: ${BANK_WEBHOOK_SECRET}
+  web:
+    build: {context: ., dockerfile: web/Dockerfile}
+    ports: ["127.0.0.1:${HTTP_PORT:-8080}:8080"]
+    depends_on:
+      auth-service: {condition: service_healthy}
+      wallet-service: {condition: service_healthy}
+      notification-service: {condition: service_healthy}
+      bank-simulator: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:8080/]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    volumes: [./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro]
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://localhost:9090/-/healthy]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  grafana:
+    image: grafana/grafana:12.2.0
+    environment:
+      GF_SECURITY_ADMIN_USER: ${ADMIN_USERNAME}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD}
+      GF_SERVER_ROOT_URL: http://localhost:${HTTP_PORT:-8080}/grafana/
+      GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://localhost:3000/api/health]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  jaeger:
+    image: jaegertracing/all-in-one:1.72.0
+    command: [--query.base-path=/tracing]
+    environment: {COLLECTOR_OTLP_ENABLED: "true"}
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://localhost:14269/]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  postgres-data:
+  kafka-data:
+  grafana-data:

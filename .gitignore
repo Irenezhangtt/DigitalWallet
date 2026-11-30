@@ -1,0 +1,9 @@
+.env
+node_modules/
+**/target/
+web/dist/
+.artifacts/
+*.log
+*.tsbuildinfo
+__pycache__/
+*.pyc
