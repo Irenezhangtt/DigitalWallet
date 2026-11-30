@@ -1,38 +1,56 @@
 # Digital Wallet Platform
 
-A full-stack USD wallet demo built from the **Digital Wallet Platform: Requirements Specification**. It supports everyday payment flows while exploring the harder part of a wallet: keeping money correct when requests overlap, responses disappear, and dependencies fail. All banking is simulated; no real money moves.
+> Deposit. Transfer. Withdraw. Keep money consistent through retries and failures.
 
-## What the wallet does
+A full-stack USD wallet demo based on the project design specification, with simulated banking.
 
-Customers can register and log in, open a wallet, deposit from the simulated bank, find another customer and transfer money with a note, or withdraw back to the bank. The dashboard shows available and reserved funds, daily spending, transaction history, and deposit/withdrawal progress. A notification inbox reports payment outcomes and supports read/unread management.
+## Product at a glance
 
-Transfers complete immediately within the wallet database. Deposits and withdrawals are asynchronous: a deposit becomes spendable only after confirmed bank success; a withdrawal reserves funds immediately, then either completes or returns the funds on confirmed failure. The UI polls pending operations so their outcome appears without a page reload.
+- **Move money:** bank deposits, instant wallet transfers, and bank withdrawals.
+- **Track money:** available/reserved balances, spending limits, and transaction history.
+- **Stay informed:** pending-payment updates and a read/unread notification inbox.
+- **Operate the system:** admin reconciliation, accounting checks, and bank fault simulation.
 
-Administrators can check accounting integrity, inspect pending operations and event backlogs, trigger reconciliation, and simulate bank declines, outages, slow responses, and duplicate or missing callbacks. Prometheus, Grafana, and Jaeger expose service health, metrics, and traces for investigating these scenarios.
+**Demo journey:** Alice deposits **$100** → sends Bob **$12.50** → withdraws **$20** → Alice has **$67.50**, Bob **$12.50**.
 
-## How the design handles edge cases
+## Design highlights
 
-**Concurrent spending and inconsistent balances.** Monetary values are integer cents. Each transfer updates both wallets, ledger entries, daily usage, and its event record in one PostgreSQL transaction. Account locks follow a consistent order, and retryable database conflicts retry the whole transaction. Competing requests cannot spend the same balance or bypass the daily limit. An immutable double-entry ledger and database constraints enforce balanced postings; an admin integrity check detects discrepancies between balances, entries, and pending reserves.
+- **Accountable money:** integer cents, immutable double-entry ledger, and database-enforced balanced postings.
+- **Atomic payments:** balances, ledger, daily usage, idempotency responses, and events commit together.
+- **Recoverable workflows:** durable pending operations, bank reconciliation, and transactional outbox.
+- **Visible operations:** structured logs, Prometheus metrics, Grafana dashboards, and Jaeger traces.
 
-**Double-clicks, retries, and lost responses.** Money requests use a persistent idempotency key scoped to the user and endpoint. Repeating the same key and request returns the original successful response without another debit—even after a service restart. An overlapping request reports that processing is in progress; changing the payload under an already stored key is rejected. Failed transactions roll back without storing a successful response. This protection depends on reusing the original key; a new key represents a new payment.
+**Core idea:** commit wallet changes atomically; recover external work from durable state.
 
-**Bank timeouts and missing callbacks.** A timeout means the bank result is unknown, so it leaves the operation pending. The worker queries the bank and, if necessary, resubmits using the same reference, with bounded retries and a circuit breaker. Pending work is stored in PostgreSQL and resumes after wallet-service restarts. A withdrawal is refunded only on confirmed failure, preventing a timeout from both paying the recipient and returning the sender's money.
+## Edge cases covered
 
-**Repeated results and failed withdrawals across midnight.** Signed callbacks and reconciliation share one settlement path. It locks the operation and checks its state before applying money changes, so duplicate callbacks or racing recovery jobs settle it once. Invalid signatures, stale callback timestamps, and mismatched references, types, or amounts are rejected. A failed withdrawal reverses its reserved funds and releases the allowance on the original UTC request date, even if failure arrives the next day.
+- **Concurrent spending** → ordered database locks prevent overspending and daily-limit bypass; retryable conflicts retry the transaction.
+- **Double-clicks / lost responses** → reuse the same idempotency key to replay the original result without another debit; changed payloads are rejected.
+- **Bank timeout / missing callback** → keep the payment pending and query the bank using the same reference; refund only on confirmed failure.
+- **Duplicate callbacks / competing recovery jobs** → one locked settlement path applies the result once; invalid signatures and stale callbacks are rejected.
+- **Withdrawal fails after UTC midnight** → restore reserved funds and release the original day's allowance.
+- **Wallet crashes mid-workflow** → persisted pending work resumes after restart; committed idempotency records protect retries.
+- **Kafka outage / event redelivery** → outbox retries publication; consumer deduplication prevents duplicate notifications. Malformed messages go to a dead-letter topic.
+- **Invalid input / unauthorized access** → amount validation, JWT checks, and resource ownership protect payment APIs; cursor pagination keeps existing history stable during new writes.
 
-**Kafka outages, duplicate events, and broken messages.** The payment and its outbox event commit together, so Kafka downtime delays notifications without blocking payment commits. The relay retries unpublished work after recovery. Delivery is at least once: a crash can produce duplicates, which the notification service suppresses by recording the event ID and notifications in one transaction before acknowledging it. Malformed messages go to a dead-letter topic; subsequent valid messages can still be processed.
+**Outcome:** retries preserve payment identity, uncertain bank results stay pending, and notification delivery can recover independently.
 
-**Invalid requests, unauthorized access, and changing history.** Validation rejects fractional or out-of-range amounts, self-transfers, insufficient funds, and excess daily spending. JWT and ownership checks isolate customers' records; another customer's resource returns 404. Cursor pagination keeps existing statement entries stable as new entries arrive. By default, each operation is $0.01–$2,000, and transfers plus requested withdrawals share a $5,000 UTC daily allowance; these limits are configurable.
+## Stack
 
-## Architecture and stack
+- **Frontend:** React · TypeScript · Ant Design · Nginx.
+- **Backend:** Java 21 · Spring Boot · JPA + JdbcTemplate · Flyway · OpenAPI / Swagger UI.
+- **Infrastructure:** PostgreSQL · Kafka · Resilience4j · Docker Compose · Micrometer / OpenTelemetry.
+- **Services:** authentication, wallet, bank simulator, and notifications; separate databases/users for persisted service data.
 
-Nginx serves the **React / TypeScript / Ant Design** frontend and routes API requests to four **Java 21 / Spring Boot** services: authentication, wallet, bank simulator, and notifications. Authentication, wallet, and notifications each own a separate PostgreSQL database and database user. The wallet calls the bank over HTTP and publishes events through Kafka; notifications consume those events asynchronously.
+## Validation
 
-Persistence uses **Spring Data JPA** for ordinary reads/CRUD and **JdbcTemplate** for explicit money transactions and locking, with **Flyway** migrations. **Resilience4j** handles bank-call resilience, **springdoc OpenAPI / Swagger UI** documents APIs, and **Micrometer / OpenTelemetry** supplies observability. Cross-service coordination uses durable state, reconciliation, and an outbox rather than distributed transactions. See the [architecture diagrams](docs/architecture.md) for details.
+- **14 JUnit tests** and **17 Full HTTP acceptance scenarios** passed in the recorded run.
+- **2,000 transfers / 32 threads**, competing spenders, bank failures, Kafka recovery, and wallet crash recovery exercised.
+- Customer/admin browser flows and security checks verified; evidence and limits documented below.
 
-## Run locally
+## Try it
 
-Install Docker with Compose and Python 3, then run:
+Requires Docker with Compose and Python 3.
 
 ```sh
 git clone https://github.com/Irenezhangtt/DigitalWallet.git
@@ -41,29 +59,10 @@ python3 scripts/setup.py
 docker compose up --build -d --wait
 ```
 
-Open **http://localhost:8080**. Register two customers, open their wallets, deposit into one, then try a transfer and a withdrawal. For the admin console, use `ADMIN_USERNAME` and `ADMIN_PASSWORD` from the generated, Git-ignored `.env`. Grafana uses `ADMIN_USERNAME` and `GRAFANA_PASSWORD`.
+- **App:** http://localhost:8080 — register two customers and open their wallets.
+- **Admin:** credentials are generated in the Git-ignored `.env` (`ADMIN_USERNAME` / `ADMIN_PASSWORD`).
+- **Stop:** `docker compose down` preserves database volumes.
 
-```sh
-docker compose logs -f wallet-service
-docker compose down
-```
+**Demo scope:** simulated bank with in-memory state; auth restarts require login again; UI retry keys are not restored after reload. System-account locking favors correctness over settlement throughput.
 
-`down` preserves database volumes. Change `HTTP_PORT` in `.env` if port 8080 is occupied. Existing database passwords are retained in their volumes; changing `.env` alone does not rotate them.
-
-## Verification and further reading
-
-Recorded verification includes **14 JUnit tests** against real PostgreSQL/Kafka where applicable, **all 17 Full HTTP acceptance scenarios**, wallet crash recovery, security checks, and customer/admin browser flows. The concurrency tests include 2,000 transfers across 32 threads and twenty requests competing for the same balance. Evidence and test limitations are in the [verification report](docs/verification.md); individual requirements and implementation links are in the [detailed mapping](docs/requirements.md).
-
-With Java 21, Maven, and Docker available, run:
-
-```sh
-mvn -Dapi.version=1.44 test
-python3 scripts/acceptance.py --full
-python3 scripts/security_smoke.py
-```
-
-The Maven API-version override supports Docker Engine 29. HTTP checks target the running stack. The Full suite deliberately stops/restarts Kafka and kills/restarts wallet-service, so use a local demo instance.
-
-## Demo boundaries
-
-The bank intentionally stores its state in memory. Auth-service generates new signing keys on restart, requiring users to log in again. Payment retry keys survive within the active UI dialog but are not restored after a page reload. System-account locks favor accounting simplicity over settlement throughput; this demo demonstrates correctness under the tested failures, without a production availability or throughput guarantee.
+[Architecture & diagrams](docs/architecture.md) · [Verification & evidence](docs/verification.md) · [Requirements & test commands](docs/requirements.md)
