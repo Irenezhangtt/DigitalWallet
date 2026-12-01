@@ -13,14 +13,15 @@ A full-stack USD wallet demo based on the project design specification, with sim
 
 **Demo journey:** Alice deposits **$100** → sends Bob **$12.50** → withdraws **$20** → Alice has **$67.50**, Bob **$12.50**.
 
-## High-level design
+## 1. High-level design
 
 ```mermaid
-flowchart LR
-    U["React SPA"] --> G["Nginx"]
+flowchart TB
+    U["Customer and admin browsers"] --> G["React UI served by Nginx"]
     G --> A["auth-service"]
     G --> W["wallet-service"]
     G --> N["notification-service"]
+    G -->|"Bank fault controls"| B["bank-simulator"]
     W -. "JWT verification via JWKS" .-> A
     N -. "JWT verification via JWKS" .-> A
     A --> AD[("auth DB")]
@@ -28,13 +29,21 @@ flowchart LR
     N --> ND[("notification DB")]
     W -->|"HTTP: query, CHARGE, PAYOUT"| B["bank-simulator"]
     B -->|"Signed webhook"| W
-    W -->|"Outbox relay"| K["Kafka: wallet.events"]
-    K --> N
+    W -->|"Publish committed outbox events"| K["Kafka: wallet.events"]
+    K -->|"Deliver wallet events"| N
 ```
 
-The Maven project contains four independently deployed Spring Boot services. The `web` module contains the UI and Nginx proxy. The `common` module contains shared Java utilities. The bank simulator keeps its own in-memory transaction state.
+| Component | Responsibility | Data ownership |
+| --- | --- | --- |
+| `web` | Serves the React UI, routes API traffic, and exposes the admin console | No database |
+| `auth-service` | Registers users, issues JWTs, and publishes verification keys | Users and password hashes |
+| `wallet-service` | Moves money, enforces limits, settles bank operations, and publishes events | Accounts, ledger, payment state, idempotency, and outbox |
+| `bank-simulator` | Simulates charges and payouts, sends signed callbacks, and supports fault presets | Bank transactions held in memory |
+| `notification-service` | Consumes wallet events and serves customer inboxes | Notifications and processed event IDs |
 
-## Database design
+The Maven build also includes `common`, a shared Java library. Wallet and notification services verify JWTs locally using auth-service's public keys. Each persisted service owns a separate database and uses Flyway migrations.
+
+## 2. Database design
 
 | Database | Tables and responsibilities |
 | --- | --- |
@@ -44,7 +53,24 @@ The Maven project contains four independently deployed Spring Boot services. The
 | Wallet | `idempotency` stores the request hash and original response per user, endpoint, and key. `outbox` holds committed events until publication. |
 | Notification | `processed_event` deduplicates Kafka events by ID. `notification` stores each recipient's inbox entries. |
 
-## How money moves
+### Core schema relationships
+
+```mermaid
+erDiagram
+    ACCOUNT ||--o{ LEDGER_ENTRY : records
+    ACCOUNT ||--o{ TRANSFER : sends
+    ACCOUNT ||--o{ TRANSFER : receives
+    ACCOUNT ||--o{ OPERATION : owns
+    ACCOUNT ||--o{ DAILY_USAGE : tracks
+```
+
+- **Accounts and ledger.** The unique `account.user_id` allows one wallet per customer. Each ledger entry references an account and has a unique `(account_id, sequence)` for statement pagination. A shared `posting_id` groups the entries for a single posting. PostgreSQL checks that they sum to zero at commit.
+- **Payments and limits.** `transfer.from_wallet_id` and `transfer.to_wallet_id` reference the two accounts. `operation.wallet_id` references the wallet for a deposit or withdrawal. `daily_usage` uses `(wallet_id, day)` as its primary key, with the day measured in UTC.
+- **Idempotency and delivery.** `idempotency` uses `(user_id, endpoint, key)` as its primary key. `outbox.event_id` is unique, and `sent_at IS NULL` identifies events awaiting publication. The notification database uses `event_id` as the processed-event primary key and enforces one notification per `(event_id, user_id)`.
+
+Foreign keys shown above stay within the wallet database. User and event IDs connect records across service boundaries through API calls and events.
+
+## 3. Money movement and reliability
 
 ### Transfer — synchronous settlement
 
@@ -116,6 +142,60 @@ sequenceDiagram
 **Request and bank idempotency.** A retry with the same key and payload replays the stored HTTP response. A changed payload receives `422`, and a request still executing under the same key can return `409`. Bank retries reuse the operation ID as the reference. The signed webhook and reconciliation job use the same settlement path, which locks the operation and applies the result only while it is `PENDING`. Pending operations remain available for reconciliation after a wallet-service restart.
 
 **Outbox and Kafka.** Wallet transactions commit business changes and their outbox events together. The relay publishes committed rows and marks them sent after Kafka acknowledges publication. An outage leaves rows available for retry. A crash after publication can cause redelivery, so the notification consumer saves the event ID and recipient notifications in one database transaction before acknowledging Kafka. A replay of that event produces zero additional notifications.
+
+### Ledger postings
+
+| Operation | Balance decreases | Balance increases |
+| --- | --- | --- |
+| Transfer | Sender wallet | Recipient wallet |
+| Deposit confirmed | `EXTERNAL_BANK` | Customer wallet |
+| Withdrawal requested | Customer wallet | `PAYOUT_HOLD` |
+| Withdrawal confirmed | `PAYOUT_HOLD` | `EXTERNAL_BANK` |
+| Withdrawal declined | `PAYOUT_HOLD` | Customer wallet |
+
+Each posting adds up to zero. PostgreSQL rejects unbalanced postings at commit and blocks changes to existing ledger entries.
+
+## 4. Live demo walkthrough
+
+The project specification defines seven baseline checks. Run B2–B6 in the browser with fresh Alice and Bob accounts and the bank simulator set to **Normal**. Run B7 with an HTTP client such as curl or Bruno.
+
+| Step | What to do | What to show |
+| --- | --- | --- |
+| B1. Startup | Start the stack using the commands under [Try it](#try-it), then run `docker compose ps`. | Every container reports `healthy` with no additional initialization after startup. |
+| B2. Register and open wallets | Register Alice and Bob, sign in as each customer, and open their wallets. | Each customer has one wallet with a **$0.00** balance. |
+| B3. Deposit | As Alice, select **Add money** and enter **$100.00**. Open Activity and Notifications. Save the deposit ID from the response for B7. | The deposit moves from `PENDING` to `SUCCEEDED`. Alice has **$100.00**, one deposit entry, and one new notification. |
+| B4. Transfer | As Alice, look up Bob by username and send **$12.50** with the note `Lunch`. Open both customers' activity and inboxes. | Alice has **$87.50** and Bob has **$12.50**. Both see the transfer note, running balance, and a new notification. |
+| B5. Withdraw | As Alice, withdraw **$20.00**. Watch the operation status and reserved balance. | While pending, **$20.00** is reserved. After success, reserved funds return to **$0.00** and Alice's available balance is **$67.50**. She sees notifications for the withdrawal request and settlement. |
+| B6. Invalid operations | As Alice, try sending **$80.00** to Bob, sending **$1.00** to yourself, and looking up an unused username. | The UI shows the errors for `INSUFFICIENT_FUNDS`, `SAME_WALLET`, and `WALLET_NOT_FOUND`, respectively. Neither balance changes and no transfer entry is added. |
+| B7. Access control | Send `GET /api/v1/wallets/me` without an Authorization header. Then send `GET /api/v1/deposits/{id}` using Alice's deposit ID and Bob's bearer token. | The unauthenticated wallet request returns `401 UNAUTHENTICATED`. Bob's attempt to read Alice's deposit returns `404 NOT_FOUND`. |
+
+For B3–B6, use Chrome DevTools **Network → Fetch/XHR** with the filter `method:POST` to show submitted money requests. Change the filter to `lookup` to show username searches. Select a request and open **Response** to show its business result or error code.
+
+### B7. Verify access control with curl
+
+1. In Terminal, request the current wallet without an Authorization header.
+
+   ```sh
+   curl -i 'http://127.0.0.1:8080/api/v1/wallets/me'
+   ```
+
+   Verify HTTP `401` and the response code `UNAUTHENTICATED`.
+
+2. In Alice's Chrome window, open **Network → deposits (202) → Response** and copy the `id` from her B3 deposit. In Bob's window, sign in and copy the value of `wallet.token` from **DevTools → Application → Session storage → http://127.0.0.1:8080**. Use the same local origin when signing in and sending requests.
+
+   In the default macOS Terminal shell (zsh), run each line and paste the requested value at the prompt.
+
+   ```zsh
+   read -r 'DEPOSIT_ID?Paste Alice’s deposit ID: '
+   read -rs 'BOB_TOKEN?Paste Bob’s token (hidden): '
+   printf '\n'
+   curl -i \
+     -H "Authorization: Bearer $BOB_TOKEN" \
+     "http://127.0.0.1:8080/api/v1/deposits/$DEPOSIT_ID"
+   unset BOB_TOKEN DEPOSIT_ID
+   ```
+
+   Verify HTTP `404` and the response code `NOT_FOUND`. To confirm the deposit ID exists, open the same deposit in Alice's Activity first. Keep Bob's token out of the recording.
 
 ## Edge cases covered
 
